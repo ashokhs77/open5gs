@@ -2105,9 +2105,17 @@ void smf_gsm_state_operational(ogs_fsm_t *s, smf_event_t *e)
                 rv = gsm_handle_pdu_session_modification_request(sess, stream,
                         &nas_message->gsm.pdu_session_modification_request);
                 if (rv != OGS_OK) {
-                    ogs_error("[%s:%d] Cannot handle NAS message",
-                            smf_ue->supi, sess->psi);
-                    OGS_FSM_TRAN(s, smf_gsm_state_exception);
+                    /*
+                     * The handler has already answered with PDU SESSION
+                     * MODIFICATION REJECT; the PDU session stays as it was
+                     * (TS 24.501 6.4.2.5). The exception state cleared the
+                     * session inside the SMF only, with no PFCP deletion and
+                     * no notice to the AMF or UE: every later request for it
+                     * got 404 and the UE lost IMS until it re-established
+                     * the PDU session.
+                     */
+                    ogs_error("[%s:%d] UE-requested modification rejected, "
+                            "PDU session kept", smf_ue->supi, sess->psi);
                 }
             }
             break;

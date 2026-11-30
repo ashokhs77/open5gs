@@ -417,8 +417,11 @@ int gsm_handle_pdu_session_modification_qos_rules(
                 return OGS_ERROR;
             }
 
-            smf_pf_remove_all(qos_flow);
-
+            /*
+             * The packet filters go with the QoS flow (smf_bearer_remove)
+             * once the removal is accepted; dropping them here left a
+             * rejected request with QoS flows stripped of their filters.
+             */
             *pfcp_flags |= OGS_PFCP_MODIFY_REMOVE;
             qos_flow_find_or_add(&sess->qos_flow_to_modify_list,
                                     qos_flow, to_modify_node);
@@ -769,7 +772,18 @@ int gsm_handle_pdu_session_modification_request(
         }
     }
 
-    if (ogs_list_count(&sess->qos_flow_to_modify_list) != 1) {
+    /*
+     * TS 24.501 6.3.2.4 / 6.4.2: a UE that finds a semantic error in a QoS
+     * operation (5GSM cause #83) asks to delete the QoS rules concerned, and
+     * one request can name several of them (seen: "create" for rule IDs the
+     * UE still held, because it lost the radio link before the earlier
+     * delete reached it -> request to delete rules 2 and 3). Removal of
+     * several QoS flows is handled as one list, as for a network-requested
+     * release. Any other modification must still concern one QoS flow.
+     */
+    if (ogs_list_count(&sess->qos_flow_to_modify_list) == 0 ||
+        (ogs_list_count(&sess->qos_flow_to_modify_list) > 1 &&
+         (pfcp_flags & OGS_PFCP_MODIFY_REMOVE) == 0)) {
         ogs_error("[%s:%d] Invalid modification request [modify:%d]",
                 smf_ue->supi, sess->psi,
                 ogs_list_count(&sess->qos_flow_to_modify_list));
@@ -813,10 +827,11 @@ int gsm_handle_pdu_session_modification_request(
         }
 
     } else {
+        /* UE input (e.g. only "modify without packet filters"): reject. */
         ogs_error("[%s:%d] Invalid modification request "
                 "[Unknown pfcp_flags:0x%llx]",
                 smf_ue->supi, sess->psi, (long long)pfcp_flags);
-        ogs_assert_if_reached();
+        goto cleanup;
     }
 
     ogs_assert(OGS_OK ==
