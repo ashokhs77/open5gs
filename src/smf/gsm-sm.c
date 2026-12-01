@@ -139,7 +139,7 @@ static bool send_ccr_init_req_gx_gy(smf_sess_t *sess, ogs_gtp_xact_t *gtp_xact)
     return true;
 }
 
-static bool send_ccr_termination_req_gx_gy_s6b(
+static void send_ccr_termination_req_gx_gy_s6b(
         smf_sess_t *sess, ogs_gtp_xact_t *gtp_xact)
 {
     /* Keep the existing RAT/Gy policy for established sessions. The Initial
@@ -151,18 +151,18 @@ static bool send_ccr_termination_req_gx_gy_s6b(
 
     if (use_gy == -1) {
         ogs_error("No Gy Diameter Peer");
-        /* TODO: drop Gx connection here,
-         * possibly move to another "releasing" state! */
         if (gtp_xact) {
             uint8_t gtp_cause = (gtp_xact->gtp_version == 1) ?
                 OGS_GTP1_CAUSE_NO_RESOURCES_AVAILABLE :
                 OGS_GTP2_CAUSE_UE_NOT_AUTHORISED_BY_OCS_OR_EXTERNAL_AAA_SERVER;
             send_gtp_error_msg(sess, gtp_xact, gtp_cause);
+            /* Gx and S6b still need termination. Their answers must
+             * not send another response to this GTP request. */
+            gtp_xact = NULL;
         } else {
             ogs_error("No GTP transaction : "
                     "Cannot report 'No Gy Diameter Peer' to the peer");
         }
-        return false;
     }
 
     if (sess->gtp_rat_type == OGS_GTP2_RAT_TYPE_WLAN) {
@@ -177,15 +177,45 @@ static bool send_ccr_termination_req_gx_gy_s6b(
             OGS_DIAM_GX_CC_REQUEST_TYPE_TERMINATION_REQUEST);
 
     if (use_gy == 1) {
-        /* Gy is available,
-         * set up session for the bearer before accepting it towards the UE */
         sess->sm_data.gy_ccr_term_in_flight = true;
         sess->gy.reporting_reason = OGS_DIAM_GY_REPORTING_REASON_FINAL;
         smf_gy_send_ccr(
                 sess, gtp_xact ? gtp_xact->id : OGS_INVALID_POOL_ID,
                 OGS_DIAM_GY_CC_REQUEST_TYPE_TERMINATION_REQUEST);
     }
-    return true;
+}
+
+static void release_epc_auth_without_gtp(ogs_fsm_t *s, smf_sess_t *sess)
+{
+    /* Terminate only sessions confirmed by an Initial answer. In
+     * particular, enabled Gy and default SUCCESS values do not imply
+     * that a Diameter session was actually created. */
+    sess->sm_data.gx_ccr_term_in_flight =
+        sess->sm_data.gx_session_created;
+    sess->sm_data.gy_ccr_term_in_flight =
+        sess->sm_data.gy_session_created;
+    sess->sm_data.s6b_str_in_flight =
+        sess->sm_data.s6b_session_created;
+
+    if (!sess->sm_data.gx_ccr_term_in_flight &&
+        !sess->sm_data.gy_ccr_term_in_flight &&
+        !sess->sm_data.s6b_str_in_flight) {
+        OGS_FSM_TRAN(s, smf_gsm_state_session_will_release);
+        return;
+    }
+
+    OGS_FSM_TRAN(s, smf_gsm_state_wait_epc_auth_release);
+
+    /* No further GTP response is due when Diameter termination completes. */
+    if (sess->sm_data.gx_ccr_term_in_flight)
+        smf_gx_send_ccr(sess, OGS_INVALID_POOL_ID,
+                OGS_DIAM_GX_CC_REQUEST_TYPE_TERMINATION_REQUEST);
+    if (sess->sm_data.gy_ccr_term_in_flight)
+        smf_gy_send_ccr(sess, OGS_INVALID_POOL_ID,
+                OGS_DIAM_GY_CC_REQUEST_TYPE_TERMINATION_REQUEST);
+    if (sess->sm_data.s6b_str_in_flight)
+        smf_s6b_send_str(sess, NULL,
+                OGS_DIAM_TERMINATION_CAUSE_DIAMETER_LOGOUT);
 }
 
 static bool hsmf_update_has_up_cnx_state(smf_sess_t *sess)
@@ -678,36 +708,7 @@ test_can_proceed:
             send_gtp_error_msg(sess, gtp_xact, gtp_cause);
         }
 
-        /* Terminate only sessions confirmed by an Initial answer. In
-         * particular, enabled Gy and default SUCCESS values do not imply
-         * that a Diameter session was actually created. */
-        sess->sm_data.gx_ccr_term_in_flight =
-            sess->sm_data.gx_session_created;
-        sess->sm_data.gy_ccr_term_in_flight =
-            sess->sm_data.gy_session_created;
-        sess->sm_data.s6b_str_in_flight =
-            sess->sm_data.s6b_session_created;
-
-        if (!sess->sm_data.gx_ccr_term_in_flight &&
-            !sess->sm_data.gy_ccr_term_in_flight &&
-            !sess->sm_data.s6b_str_in_flight) {
-            OGS_FSM_TRAN(s, smf_gsm_state_session_will_release);
-            return;
-        }
-
-        OGS_FSM_TRAN(s, smf_gsm_state_wait_epc_auth_release);
-
-        /* No GTP association: wait_epc_auth_release must not send a Delete
-         * Session Response for this failed Create Session transaction. */
-        if (sess->sm_data.gx_ccr_term_in_flight)
-            smf_gx_send_ccr(sess, OGS_INVALID_POOL_ID,
-                    OGS_DIAM_GX_CC_REQUEST_TYPE_TERMINATION_REQUEST);
-        if (sess->sm_data.gy_ccr_term_in_flight)
-            smf_gy_send_ccr(sess, OGS_INVALID_POOL_ID,
-                    OGS_DIAM_GY_CC_REQUEST_TYPE_TERMINATION_REQUEST);
-        if (sess->sm_data.s6b_str_in_flight)
-            smf_s6b_send_str(sess, NULL,
-                    OGS_DIAM_TERMINATION_CAUSE_DIAMETER_LOGOUT);
+        release_epc_auth_without_gtp(s, sess);
     }
 }
 
@@ -950,10 +951,10 @@ void smf_gsm_state_wait_pfcp_establishment(ogs_fsm_t *s, smf_event_t *e)
                         sess, pfcp_xact,
                         &pfcp_message->pfcp_session_establishment_response);
                 if (pfcp_cause != OGS_PFCP_CAUSE_REQUEST_ACCEPTED) {
-                    /* FIXME: tear down Gy and Gx */
                     gtp_cause = gtp_cause_from_pfcp(
                                     pfcp_cause, gtp_xact->gtp_version);
                     send_gtp_error_msg(sess, gtp_xact, gtp_cause);
+                    release_epc_auth_without_gtp(s, sess);
                     return;
                 }
 
@@ -1052,10 +1053,8 @@ void smf_gsm_state_wait_pfcp_establishment(ogs_fsm_t *s, smf_event_t *e)
         case SMF_TIMER_PFCP_NO_ESTABLISHMENT_RESPONSE:
             if (sess->epc) {
                 gtp_xact = ogs_gtp_xact_find_by_id(e->gtp_xact_id);
-                if (send_ccr_termination_req_gx_gy_s6b(sess, gtp_xact) == true)
-                    OGS_FSM_TRAN(s, smf_gsm_state_wait_epc_auth_release);
-                else
-                    OGS_FSM_TRAN(s, smf_gsm_state_session_will_release);
+                send_ccr_termination_req_gx_gy_s6b(sess, gtp_xact);
+                OGS_FSM_TRAN(s, smf_gsm_state_wait_epc_auth_release);
             } else {
                 OGS_FSM_TRAN(s, smf_gsm_state_5gc_n1_n2_reject);
             }
@@ -1159,13 +1158,11 @@ void smf_gsm_state_operational(ogs_fsm_t *s, smf_event_t *e)
                 if (OGS_FSM_CHECK(&sess->pfcp_node->sm, smf_pfcp_state_associated)) {
                     OGS_FSM_TRAN(s, smf_gsm_state_wait_pfcp_deletion);
                 } else {
-                    /* Node is not associated so session cannot exist there anymore,
-                     * hence release this session immediately */
-                    if (send_ccr_termination_req_gx_gy_s6b(sess, NULL) == true)
-                        OGS_FSM_TRAN(s, smf_gsm_state_wait_epc_auth_release);
-                    else
-                        OGS_FSM_TRAN(s, smf_gsm_state_session_will_release);
-                    }
+                    /* The PFCP node is no longer associated, so proceed
+                     * directly to Diameter termination. */
+                    send_ccr_termination_req_gx_gy_s6b(sess, NULL);
+                    OGS_FSM_TRAN(s, smf_gsm_state_wait_epc_auth_release);
+                }
             }
             break;
 
@@ -1193,6 +1190,15 @@ void smf_gsm_state_operational(ogs_fsm_t *s, smf_event_t *e)
                 ogs_pfcp_xact_commit(pfcp_xact);
 
                 rsp = &pfcp_message->pfcp_session_establishment_response;
+                if (rsp->cause.presence == 0) {
+                    ogs_error("No Cause");
+                    break;
+                }
+                if (rsp->cause.u8 != OGS_PFCP_CAUSE_REQUEST_ACCEPTED) {
+                    ogs_error("PFCP session restoration rejected [Cause:%d]",
+                            rsp->cause.u8);
+                    break;
+                }
                 if (rsp->up_f_seid.presence == 0) {
                     ogs_error("No UP F-SEID");
                     break;
@@ -1232,15 +1238,19 @@ void smf_gsm_state_operational(ogs_fsm_t *s, smf_event_t *e)
     case SMF_EVT_GY_MESSAGE:
         gy_message = e->gy_message;
         ogs_assert(gy_message);
-        pfcp_xact = ogs_pfcp_xact_find_by_id(e->pfcp_xact_id);
 
         switch(gy_message->cmd_code) {
         case OGS_DIAM_GY_CMD_CODE_CREDIT_CONTROL:
             switch (gy_message->cc_request_type) {
             case OGS_DIAM_GY_CC_REQUEST_TYPE_UPDATE_REQUEST:
-                ogs_assert(pfcp_xact);
+                /*
+                 * The CCR-Update was sent while handling a PFCP Session
+                 * Report Request whose response has already been sent, so
+                 * that transaction may have been deleted by the time the
+                 * CCA arrives. Handling the CCA does not need it.
+                 */
                 diam_err = smf_gy_handle_cca_update_request(
-                        sess, gy_message, pfcp_xact);
+                        sess, gy_message);
                 if (diam_err != ER_DIAMETER_SUCCESS)
                     OGS_FSM_TRAN(s, smf_gsm_state_wait_pfcp_deletion);
                 break;
@@ -2102,6 +2112,35 @@ void smf_gsm_state_operational(ogs_fsm_t *s, smf_event_t *e)
                 ogs_expect(r == OGS_OK);
                 ogs_assert(r != OGS_ERROR);
             } else {
+                /*
+                 * Issue #5087
+                 *
+                 * Open5GS handles only QoS modification here, so a request
+                 * without Requested QoS rules and Requested QoS flow
+                 * descriptions (both optional IEs, TS24.501 8.3.7.1)
+                 * is rejected. A rejected modification does not release
+                 * the PDU session (TS24.501 6.4.2.4), so stay in
+                 * the operational state.
+                 */
+                if (!(nas_message->gsm.pdu_session_modification_request.
+                        presencemask &
+                        (OGS_NAS_5GS_PDU_SESSION_MODIFICATION_REQUEST_REQUESTED_QOS_RULES_PRESENT|
+                        OGS_NAS_5GS_PDU_SESSION_MODIFICATION_REQUEST_REQUESTED_QOS_FLOW_DESCRIPTIONS_PRESENT))) {
+                    ogs_error("[%s:%d] No requested QoS rules or "
+                            "QoS flow descriptions",
+                            smf_ue->supi, sess->psi);
+                    pkbuf = gsm_build_pdu_session_modification_reject(sess,
+                            OGS_5GSM_CAUSE_REQUEST_REJECTED_UNSPECIFIED);
+                    ogs_assert(pkbuf);
+                    smf_sbi_send_sm_context_update_error(stream,
+                            OGS_SBI_HTTP_STATUS_FORBIDDEN,
+                            OGS_SBI_APP_ERRNO_N1_SM_ERRNO,
+                            "No requested QoS rules or QoS flow descriptions",
+                            NULL, pkbuf, NULL, OpenAPI_n2_sm_info_type_NULL,
+                            OpenAPI_up_cnx_state_NULL);
+                    break;
+                }
+
                 rv = gsm_handle_pdu_session_modification_request(sess, stream,
                         &nas_message->gsm.pdu_session_modification_request);
                 if (rv != OGS_OK) {
@@ -2432,20 +2471,19 @@ void smf_gsm_state_operational(ogs_fsm_t *s, smf_event_t *e)
     }
 }
 
-static ogs_pkbuf_t *build_ue_requested_n2_release(smf_sess_t *sess)
+static ogs_pkbuf_t *build_n2_release(smf_sess_t *sess, int ngap_state)
 {
     ogs_pkbuf_t *n2smbuf;
 
-    /* TS 23.502 4.3.4.2 step 3a: no N2 release for a deactivated UP. */
+    /* TS 23.502 4.3.4.2 steps 3a/3b: no N2 release for a deactivated UP. */
     if (sess->up_cnx_state == OpenAPI_up_cnx_state_DEACTIVATED) {
-        sess->ngap_state.pdu_session_resource_release =
-            SMF_NGAP_STATE_DELETE_TRIGGER_UE_REQUESTED;
+        sess->ngap_state.pdu_session_resource_release = ngap_state;
         sess->n2_released = true;
         return NULL;
     }
 
     n2smbuf = ngap_build_pdu_session_resource_release_command_transfer(
-            sess, SMF_NGAP_STATE_DELETE_TRIGGER_UE_REQUESTED,
+            sess, ngap_state,
             NGAP_Cause_PR_nas, NGAP_CauseNas_normal_release);
     ogs_assert(n2smbuf);
     return n2smbuf;
@@ -2540,32 +2578,21 @@ void smf_gsm_state_wait_pfcp_deletion(ogs_fsm_t *s, smf_event_t *e)
                             sess, pfcp_xact,
                             &pfcp_message->pfcp_session_deletion_response);
                 if (pfcp_cause != OGS_PFCP_CAUSE_REQUEST_ACCEPTED) {
-                    /* FIXME: tear down Gy and Gx */
                     if (gtp_xact) {
                         gtp_cause = gtp_cause_from_pfcp(
                                 pfcp_cause, gtp_xact->gtp_version);
                         send_gtp_error_msg(sess, gtp_xact, gtp_cause);
                     } else {
-        /*
-         * No peer is waiting for a response, so the session has to be
-         * dropped here.
-         */
                         ogs_error("No GTP transaction : "
                                 "PFCP Cause [%d] cannot be reported, "
                                 "releasing the session locally", pfcp_cause);
-                        OGS_FSM_TRAN(s, smf_gsm_state_session_will_release);
                     }
+
+                    release_epc_auth_without_gtp(s, sess);
                     break;
                 }
-                if (send_ccr_termination_req_gx_gy_s6b(
-                            sess, gtp_xact) == true) {
-                    OGS_FSM_TRAN(s, smf_gsm_state_wait_epc_auth_release);
-                } else if (!gtp_xact) {
-                    ogs_error("No GTP transaction : "
-                            "Releasing the session locally");
-                    OGS_FSM_TRAN(s, smf_gsm_state_session_will_release);
-                }
-                /* else: free session? */
+                send_ccr_termination_req_gx_gy_s6b(sess, gtp_xact);
+                OGS_FSM_TRAN(s, smf_gsm_state_wait_epc_auth_release);
             } else {
                 int r, trigger;
 
@@ -2736,7 +2763,8 @@ void smf_gsm_state_wait_pfcp_deletion(ogs_fsm_t *s, smf_event_t *e)
                             sess, OGS_5GSM_CAUSE_REACTIVATION_REQUESTED);
                         ogs_assert(param.n1smbuf);
 
-                        param.n2smbuf = build_ue_requested_n2_release(sess);
+                        param.n2smbuf = build_n2_release(
+                                sess, SMF_NGAP_STATE_DELETE_TRIGGER_UE_REQUESTED);
 
         /*
          * Skip_ind is not used when changing the PDU Session Anchor.
@@ -2835,7 +2863,8 @@ void smf_gsm_state_wait_pfcp_deletion(ogs_fsm_t *s, smf_event_t *e)
                                 sess, OGS_5GSM_CAUSE_REGULAR_DEACTIVATION);
                         ogs_assert(n1smbuf);
 
-                        n2smbuf = build_ue_requested_n2_release(sess);
+                        n2smbuf = build_n2_release(
+                                sess, SMF_NGAP_STATE_DELETE_TRIGGER_UE_REQUESTED);
 
                         ogs_assert(stream);
                         smf_sbi_send_sm_context_updated_data_n1_n2_message(
@@ -3030,14 +3059,13 @@ void smf_gsm_state_wait_pfcp_deletion(ogs_fsm_t *s, smf_event_t *e)
                         smf_n1_n2_message_transfer_param_t param;
 
                         memset(&param, 0, sizeof(param));
-                        param.state = SMF_UE_OR_NETWORK_REQUESTED_PDU_SESSION_RELEASE;
-                        param.n2smbuf = ngap_build_pdu_session_resource_release_command_transfer(
-                                sess,
-                                SMF_NGAP_STATE_DELETE_TRIGGER_PCF_INITIATED,
-                                NGAP_Cause_PR_nas,
-                                NGAP_CauseNas_normal_release);
-                        ogs_assert(param.n2smbuf);
-
+                        param.state = SMF_PCF_INITIATED_PDU_SESSION_RELEASE;
+                        sess->pti = OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED;
+                        param.n1smbuf = gsm_build_pdu_session_release_command(
+                                sess, OGS_5GSM_CAUSE_REGULAR_DEACTIVATION);
+                        ogs_assert(param.n1smbuf);
+                        param.n2smbuf = build_n2_release(
+                                sess, SMF_NGAP_STATE_DELETE_TRIGGER_PCF_INITIATED);
                         param.skip_ind = true;
 
                         smf_namf_comm_send_n1_n2_message_transfer(
@@ -3217,6 +3245,44 @@ void smf_gsm_state_wait_pfcp_deletion(ogs_fsm_t *s, smf_event_t *e)
                     smf_ue->supi, sess->psi, sbi_message->h.service.name);
             ogs_assert_if_reached();
         }
+        break;
+
+    case OGS_EVENT_SBI_SERVER:
+        sbi_message = e->h.sbi.message;
+        ogs_assert(sbi_message);
+
+        stream_id = OGS_POINTER_TO_UINT(e->h.sbi.data);
+        ogs_assert(stream_id >= OGS_MIN_POOL_ID &&
+                stream_id <= OGS_MAX_POOL_ID);
+
+        stream = ogs_sbi_stream_find_by_id(stream_id);
+        if (!stream) {
+            ogs_error("STREAM has already been removed [%d]", stream_id);
+            break;
+        }
+
+        SWITCH(sbi_message->h.resource.component[0])
+        CASE(OGS_SBI_RESOURCE_NAME_PDU_SESSIONS)
+            if (HOME_ROUTED_ROAMING_IN_HSMF(sess) &&
+                sbi_message->h.resource.component[2] &&
+                !sbi_message->h.resource.component[3] &&
+                !strcmp(sbi_message->h.resource.component[2],
+                        OGS_SBI_RESOURCE_NAME_MODIFY)) {
+                /*
+                 * Home-Routed Roaming: the V-SMF /modify can cross
+                 * the release. Answer it and keep releasing the session.
+                 */
+                ogs_warn("[%d] HsmfUpdateData during session release [%s]",
+                        sess->psi, sbi_message->h.uri);
+                smf_sbi_send_hsmf_update_error(stream,
+                        OGS_SBI_HTTP_STATUS_NOT_FOUND,
+                        OGS_SBI_APP_ERRNO_CONTEXT_NOT_FOUND, 0,
+                        "PDU session is being released",
+                        sbi_message->h.uri, NULL);
+                break;
+            }
+            break;
+        END
         break;
 
     case SMF_EVT_NGAP_MESSAGE:
@@ -3779,6 +3845,27 @@ void smf_gsm_state_wait_5gc_n1_n2_release(ogs_fsm_t *s, smf_event_t *e)
                     smf_ue->supi, sess->psi,
                     e->h.sbi.state, sbi_message->res_status,
                     stream, stream_id);
+
+                /*
+                 * TS 23.502 4.3.4.2 step 3b: PFCP deletion is complete.
+                 * If the AMF skipped the PCF-triggered release command,
+                 * no UE or RAN release response will follow.
+                 */
+                if (e->h.sbi.state == SMF_PCF_INITIATED_PDU_SESSION_RELEASE &&
+                    sbi_message->res_status == OGS_SBI_HTTP_STATUS_OK &&
+                    sbi_message->N1N2MessageTransferRspData &&
+                    sbi_message->N1N2MessageTransferRspData->cause ==
+                        OpenAPI_n1_n2_message_transfer_cause_N1_MSG_NOT_TRANSFERRED) {
+                    r = smf_sbi_cleanup_session(sess, NULL,
+                            SMF_UECM_STATE_DEREG_BY_N1N2,
+                            SMF_SBI_CLEANUP_MODE_POLICY_FIRST);
+                    ogs_expect(r == OGS_OK);
+                    ogs_assert(r != OGS_ERROR);
+
+                    OGS_FSM_TRAN(s, smf_gsm_state_5gc_session_will_deregister);
+                    break;
+                }
+
                 smf_namf_comm_handle_n1_n2_message_transfer(
                         sess, stream, e->h.sbi.state, sbi_message);
                 break;
@@ -4346,6 +4433,36 @@ void smf_gsm_state_5gc_session_will_deregister(ogs_fsm_t *s, smf_event_t *e)
                             sbi_message->h.resource.component[2], NULL));
                     OGS_FSM_TRAN(s, smf_gsm_state_exception);
                 END
+                break;
+
+            CASE(OGS_SBI_RESOURCE_NAME_PDU_SESSIONS)
+                if (HOME_ROUTED_ROAMING_IN_HSMF(sess) &&
+                    sbi_message->h.resource.component[2] &&
+                    !sbi_message->h.resource.component[3] &&
+                    !strcmp(sbi_message->h.resource.component[2],
+                            OGS_SBI_RESOURCE_NAME_MODIFY)) {
+                    /*
+                     * Home-Routed Roaming: the V-SMF /modify can cross
+                     * the release. Answer it and keep releasing the session.
+                     */
+                    ogs_warn("[%d] HsmfUpdateData during session release [%s]",
+                            sess->psi, sbi_message->h.uri);
+                    smf_sbi_send_hsmf_update_error(stream,
+                            OGS_SBI_HTTP_STATUS_NOT_FOUND,
+                            OGS_SBI_APP_ERRNO_CONTEXT_NOT_FOUND, 0,
+                            "PDU session is being released",
+                            sbi_message->h.uri, NULL);
+                    break;
+                }
+
+                ogs_error("Invalid resource name [%s]",
+                            sbi_message->h.resource.component[0]);
+                ogs_assert(true ==
+                    ogs_sbi_server_send_error(stream,
+                        OGS_SBI_HTTP_STATUS_BAD_REQUEST, sbi_message,
+                        "Invalid resource name [%s]",
+                        sbi_message->h.resource.component[0], NULL));
+                OGS_FSM_TRAN(s, smf_gsm_state_exception);
                 break;
 
             DEFAULT

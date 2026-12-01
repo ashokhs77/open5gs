@@ -221,7 +221,7 @@ upf_sess_t *upf_sess_add(ogs_pfcp_f_seid_t *cp_f_seid)
     upf_metrics_inst_global_inc(UPF_METR_GLOB_GAUGE_UPF_SESSIONNBR);
 
     ogs_info("[Added] Number of UPF-Sessions is now %d",
-            ogs_list_count(&self.sess_list));
+            ogs_pool_size(&upf_sess_pool) - ogs_pool_avail(&upf_sess_pool));
 
     return sess;
 }
@@ -255,7 +255,7 @@ int upf_sess_remove(upf_sess_t *sess)
     upf_metrics_inst_global_dec(UPF_METR_GLOB_GAUGE_UPF_SESSIONNBR);
 
     ogs_info("[Removed] Number of UPF-sessions is now %d",
-            ogs_list_count(&self.sess_list));
+            ogs_pool_size(&upf_sess_pool) - ogs_pool_avail(&upf_sess_pool));
 
     return OGS_OK;
 }
@@ -359,13 +359,17 @@ upf_sess_t *upf_sess_find_by_id(ogs_pool_id_t id)
     return ogs_pool_find_by_id(&upf_sess_pool, id);
 }
 
-upf_sess_t *upf_sess_add_by_message(ogs_pfcp_message_t *message)
+upf_sess_t *upf_sess_add_by_message(
+        ogs_pfcp_message_t *message, bool *created)
 {
     upf_sess_t *sess = NULL;
     ogs_pfcp_f_seid_t f_seid;
 
     ogs_pfcp_session_establishment_request_t *req =
-        &message->pfcp_session_establishment_request;;
+        &message->pfcp_session_establishment_request;
+
+    ogs_assert(created);
+    *created = false;
 
     if (req->cp_f_seid.presence == 0) {
         ogs_error("No CP F-SEID");
@@ -383,6 +387,7 @@ upf_sess_t *upf_sess_add_by_message(ogs_pfcp_message_t *message)
             ogs_error("No Session Context");
             return NULL;
         }
+        *created = true;
     }
     ogs_assert(sess);
 

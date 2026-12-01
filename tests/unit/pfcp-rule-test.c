@@ -319,6 +319,54 @@ static void test_validate_create_rules(abts_case *tc, void *data)
     ogs_pfcp_pool_final(&sess);
 }
 
+static void test_handle_created_pdrs(abts_case *tc, void *data)
+{
+    ogs_log_level_e level = ogs_log_get_domain_level(__ogs_pfcp_domain);
+    ogs_pfcp_sess_t sess = { 0 };
+    ogs_pfcp_tlv_created_pdr_t created_pdr[OGS_MAX_NUM_OF_PDR] = { 0 };
+    ogs_pfcp_f_teid_t f_teid = { 0 };
+    ogs_pfcp_pdr_t *first, *second;
+
+    ogs_pfcp_pool_init(&sess);
+    first = ogs_pfcp_pdr_add(&sess);
+    second = ogs_pfcp_pdr_add(&sess);
+    set_pdr_teid(first, 0x1111);
+    set_pdr_teid(second, 0x2222);
+
+    f_teid.ipv4 = 1;
+    f_teid.teid = htobe32(0x1234);
+    f_teid.addr = htobe32(0x0a2d0001);
+    created_pdr[0].presence = created_pdr[0].pdr_id.presence = 1;
+    created_pdr[0].pdr_id.u16 = first->id;
+    created_pdr[0].local_f_teid.presence = 1;
+    created_pdr[0].local_f_teid.data = &f_teid;
+    created_pdr[0].local_f_teid.len = 9; /* Flags, TEID and IPv4 address */
+    created_pdr[1].presence = 1;
+
+    /* A missing ID on the second entry leaves the first PDR untouched. */
+    if (level >= OGS_LOG_ERROR && level < OGS_LOG_DEBUG)
+        ogs_log_set_domain_level(__ogs_pfcp_domain, OGS_LOG_FATAL);
+    ABTS_INT_EQUAL(tc, OGS_PFCP_CAUSE_MANDATORY_IE_MISSING,
+            ogs_pfcp_handle_created_pdrs(&sess, created_pdr));
+    ogs_log_set_domain_level(__ogs_pfcp_domain, level);
+    ABTS_INT_EQUAL(tc, 0x1111, first->f_teid.teid);
+    ABTS_INT_EQUAL(tc, sizeof(first->f_teid), first->f_teid_len);
+
+    /* Only the first entry supplies a new F-TEID. */
+    created_pdr[1].pdr_id.presence = 1;
+    created_pdr[1].pdr_id.u16 = second->id;
+    ABTS_INT_EQUAL(tc, OGS_PFCP_CAUSE_REQUEST_ACCEPTED,
+            ogs_pfcp_handle_created_pdrs(&sess, created_pdr));
+    ABTS_INT_EQUAL(tc, 0x1234, first->f_teid.teid);
+    ABTS_TRUE(tc, f_teid.addr == first->f_teid.addr);
+    ABTS_INT_EQUAL(tc, 9, first->f_teid_len);
+    ABTS_INT_EQUAL(tc, 0x2222, second->f_teid.teid);
+    ABTS_INT_EQUAL(tc, sizeof(second->f_teid), second->f_teid_len);
+
+    ogs_pfcp_sess_clear(&sess);
+    ogs_pfcp_pool_final(&sess);
+}
+
 static void test_pdr_teid_owner(abts_case *tc, void *data)
 {
     ogs_log_level_e level = ogs_log_get_domain_level(__ogs_pfcp_domain);
@@ -486,6 +534,66 @@ static void test_far_f_teid_owner(abts_case *tc, void *data)
 
     second->gnode = NULL;
     ogs_pfcp_far_remove(second);
+    ogs_pfcp_pool_final(&sess);
+}
+
+static void test_far_find_by_remote_f_teid(abts_case *tc, void *data)
+{
+    ogs_log_level_e level = ogs_log_get_domain_level(__ogs_pfcp_domain);
+    ogs_pfcp_sess_t sess = {0};
+    ogs_pfcp_far_t *ipv4_far, *dual_stack_far;
+    ogs_pfcp_tlv_error_indication_report_t report = {0};
+    ogs_pfcp_f_teid_t f_teid = {0};
+    ogs_ip_t peer = {0};
+
+    ogs_pfcp_pool_init(&sess);
+    ipv4_far = ogs_pfcp_far_add(&sess);
+    dual_stack_far = ogs_pfcp_far_add(&sess);
+
+    /* Two peers independently assigned the same TEID. */
+    peer.ipv4 = 1;
+    peer.addr = htobe32(0xc0000201);
+    ogs_pfcp_ip_to_outer_header_creation(&peer,
+            &ipv4_far->outer_header_creation,
+            &ipv4_far->outer_header_creation_len);
+    ipv4_far->outer_header_creation.teid = 0x1234;
+
+    peer.addr = htobe32(0xc0000202);
+    peer.ipv6 = 1;
+    ogs_ipv6addr_from_string(peer.addr6, "2001:db8::2");
+    ogs_pfcp_ip_to_outer_header_creation(&peer,
+            &dual_stack_far->outer_header_creation,
+            &dual_stack_far->outer_header_creation_len);
+    dual_stack_far->outer_header_creation.teid = 0x1234;
+
+    report.presence = report.remote_f_teid.presence = 1;
+    report.remote_f_teid.data = &f_teid;
+    report.remote_f_teid.len = 5 + OGS_IPV4_LEN;
+    f_teid.teid = htobe32(0x1234);
+    f_teid.ipv4 = 1;
+    f_teid.addr = peer.addr;
+    ABTS_PTR_EQUAL(tc, dual_stack_far,
+            ogs_pfcp_far_find_by_pfcp_session_report(&sess, &report));
+
+    report.remote_f_teid.len = 5 + OGS_IPV6_LEN;
+    f_teid.ipv4 = 0;
+    f_teid.ipv6 = 1;
+    memcpy(f_teid.addr6, peer.addr6, OGS_IPV6_LEN);
+    ABTS_PTR_EQUAL(tc, dual_stack_far,
+            ogs_pfcp_far_find_by_pfcp_session_report(&sess, &report));
+
+    if (level >= OGS_LOG_ERROR && level < OGS_LOG_DEBUG)
+        ogs_log_set_domain_level(__ogs_pfcp_domain, OGS_LOG_FATAL);
+    f_teid.teid = htobe32(0x1235);
+    ABTS_PTR_EQUAL(tc, NULL,
+            ogs_pfcp_far_find_by_pfcp_session_report(&sess, &report));
+    f_teid.teid = htobe32(0x1234);
+    f_teid.addr6[15]++;
+    ABTS_PTR_EQUAL(tc, NULL,
+            ogs_pfcp_far_find_by_pfcp_session_report(&sess, &report));
+    ogs_log_set_domain_level(__ogs_pfcp_domain, level);
+
+    ogs_pfcp_sess_clear(&sess);
     ogs_pfcp_pool_final(&sess);
 }
 
@@ -780,10 +888,12 @@ abts_suite *test_pfcp_rule(abts_suite *suite)
     abts_run_test(suite, test_clear_since_mark_far_flags, NULL);
     abts_run_test(suite, test_clear_failed_create, NULL);
     abts_run_test(suite, test_validate_create_rules, NULL);
+    abts_run_test(suite, test_handle_created_pdrs, NULL);
     abts_run_test(suite, test_pdr_teid_owner, NULL);
     abts_run_test(suite, test_removed_pdr_owner, NULL);
     for (i = 0; i < OGS_ARRAY_SIZE(family); i++)
         abts_run_test(suite, test_far_f_teid_owner, &family[i]);
+    abts_run_test(suite, test_far_find_by_remote_f_teid, NULL);
     abts_run_test(suite, test_far_rekey_collision, NULL);
     abts_run_test(suite, test_remove_referenced_rules, NULL);
     abts_run_test(suite, test_find_by_packet_address_family, NULL);

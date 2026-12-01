@@ -18,6 +18,7 @@
 testunit_unit_sources = files('''
     abts-main.c
     proto-message-test.c
+    dbi-subscriber-test.c
     s1ap-message-test.c
     nas-message-test.c
     gtp-message-test.c
@@ -40,6 +41,7 @@ testunit_unit_sources = files('''
     amf-gnb-id-test.c
     amf-supi-test.c
     eir-config-test.c
+    pcc-rule-config-test.c
     ipfw-test.c
     pfcp-rule-test.c
 '''.split())
@@ -54,6 +56,7 @@ testunit_unit_exe = executable('unit',
                     libnas_eps_dep,
                     libnas_5gs_dep,
                     libsbi_dep,
+                    libdbi_dep,
                     libipfw_dep,
                     libpfcp_dep,
                     libnrf_dep,
@@ -77,6 +80,15 @@ testunit_ausf_exe = executable('ausf-unit',
     dependencies : [libausf_dep])
 
 test('ausf-unit', testunit_ausf_exe, is_parallel : false, suite: 'unit')
+
+# UDM N13 request-boundary tests link libudm alone.
+testunit_udm_exe = executable('udm-unit',
+    sources : files('udm-abts-main.c', 'udm-auth-test.c'),
+    c_args : testunit_core_cc_flags,
+    include_directories : [srcinc, include_directories('../../src/udm')],
+    dependencies : [libudm_dep])
+
+test('udm-unit', testunit_udm_exe, is_parallel : false, suite: 'unit')
 
 # UPF tests link libupf, whose metrics symbols clash with libamf.
 testunit_upf_exe = executable('upf-unit',

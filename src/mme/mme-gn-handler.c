@@ -254,13 +254,28 @@ static mme_sess_t *mme_ue_session_from_gtp1_pdp_ctx(mme_ue_t *mme_ue, const ogs_
     mme_sess_t *sess = NULL;
     mme_bearer_t *bearer = NULL;
     const ogs_gtp1_qos_profile_decoded_t *qos_pdec = &gtp1_pdp_ctx->qos_sub;
-    uint8_t pti = 1; /* Default PTI : 1 */
     uint8_t qci = 0;
     ogs_session_t *ogs_sess;
 
     ogs_sess = mme_session_find_by_apn(mme_ue, gtp1_pdp_ctx->apn);
+    if (!ogs_sess && mme_ue->num_of_session >= OGS_MAX_NUM_OF_SESS) {
+        ogs_error("No room for Gn APN [%s]", gtp1_pdp_ctx->apn);
+        return NULL;
+    }
+
+    /* A PTI identifies a NAS procedure. Use the APN to find a retained PDN. */
+    sess = mme_sess_find_by_apn(mme_ue, gtp1_pdp_ctx->apn);
+    if (!sess) {
+        sess = mme_sess_add(mme_ue,
+                OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED);
+        if (!sess) {
+            ogs_error("[%s] Failed to restore Gn session for APN [%s]",
+                    mme_ue->imsi_bcd, gtp1_pdp_ctx->apn);
+            return NULL;
+        }
+    }
+
     if (!ogs_sess) {
-        ogs_assert(mme_ue->num_of_session < OGS_MAX_NUM_OF_SESS);
         ogs_sess = &mme_ue->session[mme_ue->num_of_session];
         mme_ue->num_of_session++;
         ogs_sess->name = ogs_strdup(gtp1_pdp_ctx->apn);
@@ -279,12 +294,6 @@ static mme_sess_t *mme_ue_session_from_gtp1_pdp_ctx(mme_ue_t *mme_ue, const ogs_
     if (qos_pdec->data_octet6_to_13_present) {
         ogs_sess->ambr.downlink = qos_pdec->dec_mbr_kbps_dl * 1000;
         ogs_sess->ambr.uplink = qos_pdec->dec_mbr_kbps_ul * 1000;
-    }
-
-    sess = mme_sess_find_by_pti(mme_ue, pti);
-    if (!sess) {
-        sess = mme_sess_add(mme_ue, pti);
-        ogs_assert(sess);
     }
 
     mme_sess_set_session(sess, ogs_sess);
@@ -396,8 +405,6 @@ int mme_gn_handle_sgsn_context_response(
         goto nack_and_reject;
     }
     ogs_info("    IMSI[%s]", imsi_bcd);
-    mme_ue_set_imsi(mme_ue, imsi_bcd,
-            MME_UE_IMSI_FROM_SGSN_CONTEXT_RESPONSE);
 
     if (!resp->tunnel_endpoint_identifier_control_plane.presence) {
         ogs_error("[Gn] Rx SGSN Context Response with no Tunnel Endpoint Identifier Control Plane!");
@@ -432,6 +439,10 @@ int mme_gn_handle_sgsn_context_response(
         gtp1_cause = OGS_GTP1_CAUSE_MANDATORY_IE_INCORRECT;
         goto nack_and_reject;
     }
+
+    /* Binding the IMSI can transfer sessions from the old UE context. */
+    mme_ue_set_imsi(mme_ue, imsi_bcd,
+            MME_UE_IMSI_FROM_SGSN_CONTEXT_RESPONSE);
 
     if (gtp1_mm_ctx.imeisv_len > 0) {
         memcpy(&mme_ue->nas_mobile_identity_imeisv, &gtp1_mm_ctx.imeisv[0],
@@ -471,8 +482,7 @@ int mme_gn_handle_sgsn_context_response(
         gtp1_cause = OGS_GTP1_CAUSE_SYSTEM_FAILURE;
         goto nack_and_reject;
     }
-    /* Store sess id to be able to retrieve it later on from xact: */
-    xact->data = OGS_UINT_TO_POINTER(sess->pti);
+    xact->data = OGS_UINT_TO_POINTER(sess->id);
 
     return ret_cause;
 

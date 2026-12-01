@@ -4043,7 +4043,7 @@ mme_ue_t *mme_ue_add(enb_ue_t *enb_ue)
     ogs_info("[EBI-TRACK] UE-CREATED ue_id[%d] bitmap[0x%04x]",
             mme_ue->id, mme_ue->ebi_bitmap);
     ogs_info("[Added] Number of MME-UEs is now %d",
-            ogs_list_count(&self.mme_ue_list));
+            ogs_pool_size(&mme_ue_pool) - ogs_pool_avail(&mme_ue_pool));
 
     return mme_ue;
 }
@@ -4118,7 +4118,7 @@ void mme_ue_remove(mme_ue_t *mme_ue)
     ogs_pool_free(&mme_gn_teid_pool, mme_ue->gn.mme_gn_teid_node);
     ogs_pool_id_free(&mme_ue_pool, mme_ue);
     ogs_info("[Removed] Number of MME-UEs is now %d",
-            ogs_list_count(&self.mme_ue_list));
+            ogs_pool_size(&mme_ue_pool) - ogs_pool_avail(&mme_ue_pool));
 }
 
 void mme_ue_remove_all(void)
@@ -4181,23 +4181,29 @@ mme_ue_t *mme_ue_find_by_imsi(const uint8_t *imsi, int imsi_len)
 }
 
 static mme_ue_t *find_ue_by_guti(
-        const ogs_nas_eps_guti_t *guti, bool allow_pending, bool *pending_guti)
+        const ogs_nas_eps_guti_t *guti, bool allow_pending, mme_ue_match_e *match)
 {
     mme_ue_t *mme_ue = NULL;
 
     ogs_assert(guti);
 
     mme_ue = ogs_hash_get(self.guti_ue_hash, guti, sizeof(*guti));
-    if (!mme_ue || (MME_CURRENT_GUTI_IS_AVAILABLE(mme_ue) &&
-            memcmp(guti, &mme_ue->current.guti, sizeof(*guti)) == 0))
+    if (!mme_ue)
+        return NULL;
+
+    if (MME_CURRENT_GUTI_IS_AVAILABLE(mme_ue) &&
+            memcmp(guti, &mme_ue->current.guti, sizeof(*guti)) == 0) {
+        if (match)
+            *match = MME_UE_MATCH_GUTI;
         return mme_ue;
+    }
 
     /* Only a NAS Attach Request may look up a pending GUTI. */
     if (!allow_pending)
         return NULL;
 
-    if (pending_guti)
-        *pending_guti = true;
+    if (match)
+        *match = MME_UE_MATCH_PENDING_GUTI;
     return mme_ue;
 }
 
@@ -4217,7 +4223,7 @@ mme_ue_t *mme_ue_find_by_gn_local_teid(uint32_t teid)
 }
 
 mme_ue_t *mme_ue_find_by_message(
-        const ogs_nas_eps_message_t *message, bool *pending_guti)
+        const ogs_nas_eps_message_t *message, mme_ue_match_e *match)
 {
     mme_ue_t *mme_ue = NULL;
     const ogs_nas_eps_attach_request_t *attach_request = NULL;
@@ -4233,8 +4239,8 @@ mme_ue_t *mme_ue_find_by_message(
     const served_gummei_t *served_gummei = NULL;
     ogs_nas_eps_guti_t ogs_nas_guti;
 
-    if (pending_guti)
-        *pending_guti = false;
+    if (match)
+        *match = MME_UE_MATCH_NONE;
 
     switch (message->emm.h.message_type) {
     case OGS_NAS_EPS_ATTACH_REQUEST:
@@ -4256,6 +4262,8 @@ mme_ue_t *mme_ue_find_by_message(
 
             mme_ue = mme_ue_find_by_imsi_bcd(imsi_bcd);
             if (mme_ue) {
+                if (match)
+                    *match = MME_UE_MATCH_IMSI;
                 ogs_info("[%s] known UE by IMSI", imsi_bcd);
             } else {
                 ogs_info("[%s] Unknown UE by IMSI", imsi_bcd);
@@ -4269,7 +4277,7 @@ mme_ue_t *mme_ue_find_by_message(
             ogs_nas_guti.mme_code = eps_mobile_identity_guti->mme_code;
             ogs_nas_guti.m_tmsi = eps_mobile_identity_guti->m_tmsi;
 
-            mme_ue = find_ue_by_guti(&ogs_nas_guti, true, pending_guti);
+            mme_ue = find_ue_by_guti(&ogs_nas_guti, true, match);
             if (mme_ue) {
                 ogs_info("[%s] Known UE by GUTI[G:%d,C:%d,M_TMSI:0x%x]",
                         mme_ue->imsi_bcd,
@@ -4301,7 +4309,7 @@ mme_ue_t *mme_ue_find_by_message(
             ogs_nas_guti.mme_code = eps_mobile_identity_guti->mme_code;
             ogs_nas_guti.m_tmsi = eps_mobile_identity_guti->m_tmsi;
 
-            mme_ue = mme_ue_find_by_guti(&ogs_nas_guti);
+            mme_ue = find_ue_by_guti(&ogs_nas_guti, false, match);
             if (mme_ue) {
                 ogs_info("[%s] Known UE by GUTI[G:%d,C:%d,M_TMSI:0x%x]",
                         mme_ue->imsi_bcd,
@@ -4333,7 +4341,7 @@ mme_ue_t *mme_ue_find_by_message(
             ogs_nas_guti.mme_code = eps_mobile_identity_guti->mme_code;
             ogs_nas_guti.m_tmsi = eps_mobile_identity_guti->m_tmsi;
 
-            mme_ue = mme_ue_find_by_guti(&ogs_nas_guti);
+            mme_ue = find_ue_by_guti(&ogs_nas_guti, false, match);
             if (mme_ue) {
                 ogs_info("[%s] Known UE by GUTI[G:%d,C:%d,M_TMSI:0x%x]",
                         mme_ue->imsi_bcd,
@@ -4368,7 +4376,7 @@ mme_ue_t *mme_ue_find_by_message(
             ogs_nas_guti.mme_code = served_gummei->mme_code[0];
             ogs_nas_guti.m_tmsi = mobile_identity_tmsi->tmsi;
 
-            mme_ue = mme_ue_find_by_guti(&ogs_nas_guti);
+            mme_ue = find_ue_by_guti(&ogs_nas_guti, false, match);
             if (mme_ue) {
                 ogs_info("[%s] Known UE by GUTI[G:%d,C:%d,M_TMSI:0x%x]",
                         mme_ue->imsi_bcd,
@@ -4964,7 +4972,6 @@ mme_sess_t *mme_sess_add(mme_ue_t *mme_ue, uint8_t pti)
     mme_bearer_t *bearer = NULL;
 
     ogs_assert(mme_ue);
-    ogs_assert(pti != OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED);
 
     ogs_pool_id_calloc(&mme_sess_pool, &sess);
     ogs_assert(sess);
@@ -4979,7 +4986,12 @@ mme_sess_t *mme_sess_add(mme_ue_t *mme_ue, uint8_t pti)
     sess->dns_id = OGS_INVALID_POOL_ID;
 
     bearer = mme_bearer_add(sess);
-    ogs_assert(bearer);
+    if (!bearer) {
+        ogs_error("[%s] Failed to add default bearer (sess_id=%d, PTI=%u)",
+                mme_ue->imsi_bcd, sess->id, pti);
+        ogs_pool_id_free(&mme_sess_pool, sess);
+        return NULL;
+    }
 
     ogs_list_add(&mme_ue->sess_list, sess);
 
@@ -5190,7 +5202,7 @@ mme_bearer_t *mme_bearer_add(mme_sess_t *sess)
     if (bearer->ebi == INVALID_EPS_BEARER_ID) {
         ogs_error("Bearer add failed: EBI pool exhausted (IMSI=%s)",
                 mme_ue->imsi_bcd);
-        ogs_pool_free(&mme_bearer_pool, bearer);
+        ogs_pool_id_free(&mme_bearer_pool, bearer);
         return NULL;
     }
 
