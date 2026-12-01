@@ -1006,6 +1006,8 @@ int smf_context_parse_config(void)
                     /* handle config in sbi library */
                 } else if (!strcmp(smf_key, "metrics")) {
                     /* handle config in metrics library */
+                } else if (!strcmp(smf_key, "time")) {
+                    /* handle config in app library (ogs_app_parse_local_conf) */
                 } else
                     ogs_warn("unknown key `%s`", smf_key);
             }
