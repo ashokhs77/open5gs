@@ -448,6 +448,47 @@ reject:
     ogs_assert(r != OGS_ERROR);
 }
 
+/*
+ * TS 36.413 10.6: local release of the UE-associated logical S1-connection
+ * whose eNB UE S1AP ID was reused by the eNB in a first message.
+ *
+ * No S1AP message is sent for the old connection: the eNB has already
+ * reallocated this eNB UE S1AP ID, so a UE CONTEXT RELEASE COMMAND would hit
+ * the new UE. The MME side is released the same way as after
+ * UE CONTEXT RELEASE COMPLETE with S1 normal release: NAS timers are stopped,
+ * the mobile reachable timer is started for a registered UE and the UE goes
+ * to ECM-IDLE. The SGW is told to drop the eNB S1-U F-TEIDs with
+ * Release Access Bearers, so downlink data triggers paging.
+ */
+static void s1ap_local_release_erroneous_enb_ue(enb_ue_t *enb_ue)
+{
+    mme_ue_t *mme_ue = NULL;
+
+    ogs_assert(enb_ue);
+
+    if (enb_ue->source_ue_id != OGS_INVALID_POOL_ID ||
+        enb_ue->target_ue_id != OGS_INVALID_POOL_ID)
+        enb_ue_source_deassociate_target(enb_ue);
+
+    mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
+    if (!mme_ue || mme_ue->enb_ue_id != enb_ue->id) {
+        /* Stale S1 context not (or no longer) serving any MME-UE */
+        enb_ue_remove(enb_ue);
+        return;
+    }
+
+    if (SESSION_CONTEXT_IS_AVAILABLE(mme_ue)) {
+        /* The response handler for this action only clears the eNB S1-U
+         * paths; it does not use the (removed) enb_ue context. */
+        ogs_assert(OGS_OK ==
+            mme_gtp_send_release_access_bearers_request(enb_ue, mme_ue,
+                OGS_GTP_RELEASE_S1_CONTEXT_REMOVE_BY_LO_CONNREFUSED));
+    }
+
+    enb_ue->ue_ctx_rel_action = S1AP_UE_CTX_REL_S1_REMOVE_AND_UNLINK;
+    s1ap_handle_ue_context_release_action(enb_ue);
+}
+
 void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
 {
     int i, r;
@@ -541,8 +582,8 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
          * If a subsequent mandatory-IE validation fails below, it must be
          * released before returning; otherwise a malformed InitialUEMessage
          * can exhaust enb_ue_pool. An already-existing enb_ue (the 'else'
-         * branch) is NOT removed, so a legitimate active context is never
-         * torn down by a malformed/duplicated message. */
+         * branch) is handled per TS 36.413 10.6 there and never reaches
+         * the validation below. */
         enb_ue_new = true;
 
         /* Find MME_UE if S_TMSI included */
@@ -610,6 +651,36 @@ void s1ap_handle_initial_ue_message(mme_enb_t *enb, ogs_s1ap_message_t *message)
                 mme_ue->current.guti.m_tmsi,
                 MME_UE_HAVE_IMSI(mme_ue) ? mme_ue->imsi_bcd : "Unknown");
         }
+
+        /*
+         * TS 36.413 10.6 Handling of AP ID:
+         * If a node receives a first message that includes a remote AP ID
+         * which is erroneous e.g. an AP ID which has been stored previously
+         * for another UE-associated logical connection for the same peer
+         * node, the receiving node shall initiate an Error Indication
+         * procedure with inclusion of only the previously received AP ID
+         * from the peer node and an appropriate cause value. In this case,
+         * both nodes shall initiate a local release of any established
+         * UE-associated logical connection (for the same S1 interface)
+         * having these AP IDs as local or remote identifier.
+         *
+         * INITIAL UE MESSAGE is always a first message. Reusing the stored
+         * connection here would run the NAS PDU of a possibly different UE
+         * against the old UE's EMM/security context (seen in the field as
+         * NAS MAC failures followed by Authentication Reject on the old
+         * UE's IMSI), so the message is not processed.
+         */
+        ogs_warn("ENB_UE_S1AP_ID[%d] already in use by MME_UE_S1AP_ID[%d]: "
+                "Error Indication and local release (TS 36.413 10.6)",
+                (int)*ENB_UE_S1AP_ID, enb_ue->mme_ue_s1ap_id);
+        r = s1ap_send_error_indication(enb, NULL, ENB_UE_S1AP_ID,
+                S1AP_Cause_PR_radioNetwork,
+                S1AP_CauseRadioNetwork_unknown_enb_ue_s1ap_id);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+
+        s1ap_local_release_erroneous_enb_ue(enb_ue);
+        return;
     }
 
     if (!NAS_PDU) {
